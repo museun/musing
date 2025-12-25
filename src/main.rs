@@ -1,7 +1,4 @@
 #![cfg_attr(debug_assertions, allow(dead_code, unused_variables,))]
-
-use std::vec;
-
 mod app;
 use crate::app::Rgb;
 
@@ -18,7 +15,11 @@ impl RngExt for fastrand::Rng {
 }
 
 fn main() -> anyhow::Result<()> {
-    app::create(Vectors::new(), draw).update(update).run()
+    app::create(Vectors::new(), draw)
+        .update(update)
+        .bind('c', Vectors::clear_screen)
+        .bind('r', Vectors::reload)
+        .run()
 }
 
 struct Object {
@@ -31,6 +32,7 @@ struct Object {
 }
 
 struct Vectors {
+    should_clear: bool,
     objects: Vec<Object>,
     state: vff::State,
     max_objects: usize,
@@ -38,9 +40,19 @@ struct Vectors {
 }
 
 fn update(t: f32, width: u32, height: u32, vectors: &mut Vectors) {
+    if std::mem::take(&mut vectors.should_clear) {
+        vectors.objects.clear();
+    }
+
     vectors.state.set_size(width, height);
 
     let step = const { 1.0 / 60.0 };
+    let field_scale = 2.0;
+    let speed_scale = 100.0;
+
+    let width = width as f32;
+    let height = height as f32;
+    let aspect = width / height;
 
     if vectors.objects.len() < vectors.max_objects {
         let count = vectors.max_objects - vectors.objects.len();
@@ -56,10 +68,23 @@ fn update(t: f32, width: u32, height: u32, vectors: &mut Vectors) {
     }
 
     for obj in &mut vectors.objects {
-        let (u, v) = vectors.state.update(obj.x, obj.y, t);
-        obj.x += u * step;
-        obj.y += v * step;
+        let nx = (obj.x / width) * 2.0 - 1.0;
+        let ny = (obj.x / width) * 2.0 - 1.0;
+
+        let x = nx * aspect * field_scale;
+        let y = ny * field_scale;
+
+        let (u, v, color) = vectors.state.update(x, y, t);
+
+        obj.x += u * speed_scale * step;
+        obj.y += v * speed_scale * step;
+
+        if obj.x < 0.0 || obj.x > width || obj.y < 0.0 || obj.y > height {
+            obj.age = obj.max_age + 1.0
+        }
+
         obj.age += step;
+        obj.color = color.into_rgb();
     }
 
     vectors.objects.retain(|o| o.age <= o.max_age);
@@ -67,10 +92,7 @@ fn update(t: f32, width: u32, height: u32, vectors: &mut Vectors) {
 
 fn draw(t: f32, vectors: &Vectors, mut buf: app::Buffer<'_>) {
     buf.fill([0; 3]);
-    for obj in &vectors.objects {
-        if obj.x < 0.0 || obj.x > buf.width as f32 || obj.y < 0.0 || obj.y > buf.height as f32 {
-            continue;
-        }
+    for (i, obj) in vectors.objects.iter().enumerate() {
         buf.put(obj.x as u32, obj.y as u32, obj.color);
     }
 }
@@ -78,12 +100,23 @@ fn draw(t: f32, vectors: &Vectors, mut buf: app::Buffer<'_>) {
 impl Vectors {
     fn new() -> Self {
         let mut this = Self {
+            should_clear: true,
             objects: vec![],
             state: vff::State::new(),
             max_objects: 10000,
             rng: fastrand::Rng::new(),
         };
+        // TODO not like this
         this.state.watcher.watch("demo.lua");
         this
+    }
+
+    fn clear_screen(&mut self) {
+        self.should_clear = true;
+    }
+
+    fn reload(&mut self) {
+        // TODO not like this
+        self.state.watcher.queue("demo.lua");
     }
 }

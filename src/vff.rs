@@ -6,6 +6,8 @@ use std::{
 
 use mlua::{FromLua, Table};
 
+use crate::app::Hsv;
+
 pub struct State {
     lua: mlua::Lua,
     pub watcher: Watcher,
@@ -30,7 +32,7 @@ impl FromLua for Object {
 
 #[derive(Debug)]
 struct Vff {
-    // spawn: Option<mlua::Function>,
+    spawn: Option<mlua::Function>,
     sample: mlua::Function,
 }
 
@@ -38,7 +40,7 @@ impl FromLua for Vff {
     fn from_lua(value: mlua::Value, lua: &mlua::Lua) -> mlua::Result<Self> {
         mlua::Table::from_lua(value, lua).and_then(|table| {
             Ok(Self {
-                // spawn: table.get("spawn")?,
+                spawn: table.get("spawn")?,
                 sample: table.get("sample")?,
             })
         })
@@ -59,7 +61,7 @@ impl State {
         self.lua.globals().set("HEIGHT", height).unwrap();
     }
 
-    pub fn update(&mut self, x: f32, y: f32, t: f32) -> (f32, f32) {
+    pub fn update(&mut self, x: f32, y: f32, t: f32) -> (f32, f32, Hsv) {
         for file in self.watcher.new.drain() {
             eprintln!("new script: {}", file.display());
             Self::try_load(&self.lua, &mut self.functions, &file);
@@ -72,16 +74,22 @@ impl State {
 
         let mut u = 0.0;
         let mut v = 0.0;
+
+        let mut color = <Option<Hsv>>::None;
+        let r = (x * x + y * y).sqrt();
+        let theta = f32::atan2(y, x);
+
         for (path, Vff { sample, .. }) in &mut self.functions {
-            match sample.call::<(f32, f32)>((x, y, t)) {
-                Ok((new_u, new_v)) => {
+            match sample.call::<(f32, f32, Option<Hsv>)>((x, y, t, r, theta)) {
+                Ok((new_u, new_v, new_color)) => {
                     u += new_u;
                     v += new_v;
+                    color = color.xor(new_color);
                 }
                 Err(_err) => {}
             }
         }
-        (u, v)
+        (u, v, color.unwrap_or(Hsv::WHITE))
     }
 
     fn try_load(lua: &mlua::Lua, functions: &mut Vec<(PathBuf, Vff)>, file: &Path) {
@@ -133,6 +141,10 @@ impl Watcher {
         false
     }
 
+    pub fn queue(&mut self, path: impl Into<PathBuf>) {
+        self.new.insert(path.into());
+    }
+
     pub fn unwatch(&mut self, path: impl AsRef<Path>) -> bool {
         let path = path.as_ref();
         self.new.remove(path);
@@ -161,6 +173,18 @@ impl Watcher {
             (Some(a), _) => a.next(),
             (_, Some(b)) => b.next(),
             _ => None,
+        })
+    }
+}
+
+impl mlua::FromLua for Hsv {
+    fn from_lua(value: mlua::Value, lua: &mlua::Lua) -> mlua::Result<Self> {
+        mlua::Table::from_lua(value, lua).and_then(|table| {
+            Ok(Self {
+                h: table.get("h").or_else(|_| table.get(1))?,
+                s: table.get("s").or_else(|_| table.get(2))?,
+                v: table.get("v").or_else(|_| table.get(3))?,
+            })
         })
     }
 }

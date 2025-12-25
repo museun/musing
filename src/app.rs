@@ -1,4 +1,4 @@
-use std::{num::NonZeroU32, sync::Arc, time::Instant};
+use std::{collections::HashMap, num::NonZeroU32, sync::Arc, time::Instant};
 
 use winit::{
     application::ApplicationHandler,
@@ -7,6 +7,47 @@ use winit::{
     event_loop::EventLoop,
     window::Window,
 };
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Hsv {
+    pub h: f32,
+    pub s: f32,
+    pub v: f32,
+}
+
+impl Hsv {
+    pub const WHITE: Self = Self {
+        h: 0.0,
+        s: 0.0,
+        v: 1.0,
+    };
+
+    pub const BLACK: Self = Self {
+        h: 0.0,
+        s: 0.0,
+        v: 0.0,
+    };
+
+    pub fn into_rgb(self) -> Rgb {
+        let Self { h, s, v } = self;
+        let h = (h * 360.0).rem_euclid(360.0);
+        let c = v * s;
+        let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+        let m = v - c;
+
+        let (r0, g0, b0) = match h {
+            0.0..60.0 => (c, x, 0.0),
+            60.0..120.0 => (x, c, 0.0),
+            120.0..180.0 => (0.0, c, x),
+            180.0..240.0 => (0.0, x, c),
+            240.0..300.0 => (x, 0.0, c),
+            _ => (c, 0.0, x),
+        };
+
+        let map = |c: f32| ((c + m) * 255.0).round() as u8;
+        Rgb([map(r0), map(g0), map(b0)])
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Rgb(pub [u8; 3]);
@@ -59,7 +100,6 @@ impl<'a> Buffer<'a> {
         let index = (y * self.width + x) as usize;
         let buf = self.as_slices_mut();
         if buf.len() <= index {
-            // eprintln!("oob: {x},{y}");
             return;
         }
 
@@ -89,6 +129,40 @@ struct Ctx {
     surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
 }
 
+pub struct Keybinds<S = ()> {
+    map: HashMap<String, fn(&mut S)>,
+}
+
+impl<S> Default for Keybinds<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S> Keybinds<S> {
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+        }
+    }
+
+    pub fn with(mut self, key: impl Into<String>, func: fn(&mut S)) -> Self {
+        self.bind(key, func);
+        self
+    }
+
+    pub fn bind(&mut self, key: impl Into<String>, func: fn(&mut S)) {
+        self.map.insert(key.into(), func);
+    }
+
+    fn eval(&self, data: &mut S, key: &str) {
+        let Some(func) = self.map.get(key) else {
+            return;
+        };
+        func(data);
+    }
+}
+
 pub struct App<S = ()> {
     pub time: f32,
     pub start: Instant,
@@ -101,6 +175,7 @@ pub struct App<S = ()> {
 
     update: Option<fn(f32, u32, u32, &mut S)>,
     draw: fn(f32, &S, Buffer<'_>),
+    keybinds: Keybinds<S>,
 
     buffer: Vec<u8>,
     config: Config,
@@ -124,6 +199,7 @@ impl<S> App<S> {
             mouse_position: (0.0, 0.0),
             update: None,
             draw,
+            keybinds: Keybinds::new(),
             size: PhysicalSize::new(0, 0),
             state,
             buffer: vec![0; (config.width * config.height * 3) as usize],
@@ -131,6 +207,16 @@ impl<S> App<S> {
             ctx: None,
             window_geometry,
         }
+    }
+
+    pub fn bindings(mut self, keybinds: Keybinds<S>) -> Self {
+        self.keybinds = keybinds;
+        self
+    }
+
+    pub fn bind(mut self, key: impl Into<String>, key_press: fn(&mut S)) -> Self {
+        self.keybinds.bind(key, key_press);
+        self
     }
 
     pub fn update(mut self, update: fn(f32, u32, u32, &mut S)) -> Self {
@@ -240,7 +326,20 @@ impl<S> ApplicationHandler for App<S> {
                 self.size = size;
             }
             WindowEvent::ModifiersChanged(modifiers) => {}
-            WindowEvent::KeyboardInput { event, .. } => {}
+
+            WindowEvent::KeyboardInput {
+                event:
+                    winit::event::KeyEvent {
+                        logical_key: winit::keyboard::Key::Character(key),
+                        state: winit::event::ElementState::Pressed,
+                        repeat: false,
+                        ..
+                    },
+                ..
+            } => {
+                self.keybinds.eval(&mut self.state, &*key);
+            }
+
             WindowEvent::MouseInput { state, button, .. } => {}
             WindowEvent::CursorMoved { position, .. } => {}
             WindowEvent::CursorEntered { .. } => {}
