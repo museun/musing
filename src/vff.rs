@@ -6,7 +6,7 @@ use std::{
 
 use mlua::{FromLua, Table};
 
-use crate::app::Hsv;
+use crate::color::Hsv;
 
 pub struct State {
     lua: mlua::Lua,
@@ -56,7 +56,7 @@ impl State {
         }
     }
 
-    pub fn set_size(&mut self, width: u32, height: u32) {
+    pub fn set_size(&mut self, width: f32, height: f32) {
         self.lua.globals().set("WIDTH", width).unwrap();
         self.lua.globals().set("HEIGHT", height).unwrap();
     }
@@ -173,18 +173,6 @@ impl Watcher {
             (Some(a), _) => a.next(),
             (_, Some(b)) => b.next(),
             _ => None,
-        })
-    }
-}
-
-impl mlua::FromLua for Hsv {
-    fn from_lua(value: mlua::Value, lua: &mlua::Lua) -> mlua::Result<Self> {
-        mlua::Table::from_lua(value, lua).and_then(|table| {
-            Ok(Self {
-                h: table.get("h").or_else(|_| table.get(1))?,
-                s: table.get("s").or_else(|_| table.get(2))?,
-                v: table.get("v").or_else(|_| table.get(3))?,
-            })
         })
     }
 }
