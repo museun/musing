@@ -1,18 +1,161 @@
 use std::{
-    collections::{HashMap, HashSet},
+    iter::FusedIterator,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime},
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
-use mlua::{FromLua, Table};
+use mlua::{FromLua, IntoLua, Table};
 
 use crate::color::Hsv;
 
-pub struct State {
-    lua: mlua::Lua,
-    pub watcher: Watcher,
-    functions: Vec<(PathBuf, Vff)>,
+struct IdGenerator;
+impl IdGenerator {
+    fn next() -> usize {
+        thread_local! {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        }
+        COUNTER.with(|c| c.fetch_add(1, Ordering::Relaxed))
+    }
 }
+
+pub struct Revision {
+    source: String,
+    vff: Vff,
+    id: usize,
+}
+
+impl Revision {
+    pub fn id(&self) -> usize {
+        self.id
+    }
+
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    fn load_from_path(path: impl AsRef<Path>, lua: &mlua::Lua) -> mlua::Result<Self> {
+        let source = std::fs::read_to_string(path).map_err(mlua::Error::external)?;
+        Self::load(source, lua)
+    }
+
+    fn load(source: impl Into<String>, lua: &mlua::Lua) -> mlua::Result<Self> {
+        let source = source.into();
+        let vff = lua.load(&source).eval()?;
+        Ok(Revision {
+            source,
+            vff,
+            id: IdGenerator::next(),
+        })
+    }
+
+    fn empty(lua: &mlua::Lua) -> Self {
+        Self {
+            source: String::new(),
+            vff: Vff::noop(lua),
+            id: IdGenerator::next(),
+        }
+    }
+
+    fn rebuild(&mut self, lua: &mlua::Lua) -> mlua::Result<()> {
+        self.vff = lua.load(&self.source).eval()?;
+        Ok(())
+    }
+}
+
+pub struct History {
+    revisions: Vec<Revision>,
+    cursor: usize,
+}
+
+impl History {
+    fn new(revision: Revision) -> Self {
+        Self {
+            revisions: vec![revision],
+            cursor: 0,
+        }
+    }
+
+    pub fn back(&mut self) {
+        self.cursor = self.cursor.saturating_sub(1);
+    }
+
+    pub fn forward(&mut self) {
+        self.cursor = (self.cursor + 1).min(self.revisions.len() - 1)
+    }
+
+    pub fn current(&self) -> &Revision {
+        &self.revisions[self.cursor]
+    }
+
+    pub fn current_mut(&mut self) -> &mut Revision {
+        &mut self.revisions[self.cursor]
+    }
+
+    fn commit(&mut self, revision: Revision) {
+        if self.cursor < self.revisions.len() - 1 {
+            self.revisions[self.cursor] = revision;
+            return;
+        }
+        self.revisions.truncate(self.cursor + 1);
+        self.revisions.push(revision);
+        self.cursor = self.revisions.len() - 1;
+    }
+
+    pub fn remove_current(&mut self) {
+        self.remove(self.cursor);
+    }
+
+    pub fn remove(&mut self, index: usize) {
+        if self.revisions.len() == 1 {
+            return;
+        }
+
+        self.revisions.remove(index);
+        match self.cursor {
+            d if d > index => self.cursor -= 1,
+            d if d == index => self.cursor = self.cursor.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    pub fn iter(&self) -> HistoryIter<'_> {
+        HistoryIter {
+            len: self.revisions.len(),
+            cursor: self.cursor,
+            current: 0,
+            items: &self.revisions,
+        }
+    }
+}
+
+pub struct HistoryIter<'a> {
+    len: usize,
+    cursor: usize,
+    current: usize,
+    items: &'a [Revision],
+}
+
+impl<'a> HistoryIter<'a> {
+    pub fn total(&self) -> usize {
+        self.len
+    }
+
+    pub fn active(&self) -> usize {
+        self.cursor
+    }
+}
+
+impl<'a> Iterator for HistoryIter<'a> {
+    type Item = (usize, &'a str, bool);
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.items.get(self.current)?;
+        let item = Some((item.id(), item.source(), self.current == self.cursor));
+        self.current += 1;
+        item
+    }
+}
+
+impl<'a> FusedIterator for HistoryIter<'a> {}
 
 struct Object {
     x: u32,
@@ -36,6 +179,22 @@ struct Vff {
     sample: mlua::Function,
 }
 
+impl Vff {
+    fn noop(lua: &mlua::Lua) -> Self {
+        let value = mlua::Function::wrap_raw(|| ())
+            .into_lua(&lua)
+            .expect("noop function");
+
+        let mlua::Value::Function(sample) = value else {
+            unreachable!()
+        };
+        Self {
+            spawn: None,
+            sample,
+        }
+    }
+}
+
 impl FromLua for Vff {
     fn from_lua(value: mlua::Value, lua: &mlua::Lua) -> mlua::Result<Self> {
         mlua::Table::from_lua(value, lua).and_then(|table| {
@@ -47,12 +206,49 @@ impl FromLua for Vff {
     }
 }
 
+pub struct State {
+    lua: mlua::Lua,
+    history: History,
+    path: PathBuf,
+}
+
 impl State {
-    pub fn new() -> Self {
-        Self {
-            lua: mlua::Lua::new(),
-            watcher: Watcher::new(),
-            functions: vec![],
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+
+        let lua = mlua::Lua::new();
+        let revision = match Revision::load_from_path(&path, &lua) {
+            Ok(revision) => revision,
+            Err(err) => {
+                eprintln!("cannot load script {path}: {err}", path = path.display());
+                Revision::empty(&lua)
+            }
+        };
+
+        let history = History::new(revision);
+        Self { lua, history, path }
+    }
+
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    pub fn history_mut(&mut self) -> &mut History {
+        &mut self.history
+    }
+
+    pub fn reload(&mut self) {
+        match Revision::load_from_path(&self.path, &self.lua) {
+            Ok(revision) => {
+                eprintln!("reloaded: {path}", path = self.path.display());
+                self.history.commit(revision)
+            }
+            Err(err) => {
+                eprintln!(
+                    "cannot load script {path}: {err}",
+                    path = self.path.display()
+                )
+            }
         }
     }
 
@@ -62,117 +258,17 @@ impl State {
     }
 
     pub fn update(&mut self, x: f32, y: f32, t: f32) -> (f32, f32, Hsv) {
-        for file in self.watcher.new.drain() {
-            eprintln!("new script: {}", file.display());
-            Self::try_load(&self.lua, &mut self.functions, &file);
-        }
-
-        for file in self.watcher.changed() {
-            eprintln!("changed script: {}", file.display());
-            Self::try_load(&self.lua, &mut self.functions, file);
-        }
-
-        let mut u = 0.0;
-        let mut v = 0.0;
-
-        let mut color = <Option<Hsv>>::None;
         let r = (x * x + y * y).sqrt();
-        let theta = f32::atan2(y, x);
+        let a = f32::atan2(y, x);
 
-        for (path, Vff { sample, .. }) in &mut self.functions {
-            match sample.call::<(f32, f32, Option<Hsv>)>((x, y, t, r, theta)) {
-                Ok((new_u, new_v, new_color)) => {
-                    u += new_u;
-                    v += new_v;
-                    color = color.xor(new_color);
-                }
-                Err(_err) => {}
-            }
+        let Revision {
+            vff: Vff { sample, .. },
+            ..
+        } = self.history.current_mut();
+
+        match sample.call::<(f32, f32, Option<Hsv>)>((x, y, t, r, a)) {
+            Ok((u, v, color)) => (u, v, color.unwrap_or(Hsv::WHITE)),
+            Err(err) => (0.0, 0.0, Hsv::WHITE),
         }
-        (u, v, color.unwrap_or(Hsv::WHITE))
-    }
-
-    fn try_load(lua: &mlua::Lua, functions: &mut Vec<(PathBuf, Vff)>, file: &Path) {
-        match Self::load(lua, file) {
-            Ok(function) => {
-                functions.retain(|(k, _)| k != file);
-                functions.push((file.to_path_buf(), function));
-            }
-            Err(err) => {
-                eprintln!("cannot load {file}: {err}", file = file.display())
-            }
-        }
-    }
-
-    fn load(lua: &mlua::Lua, file: &Path) -> mlua::Result<Vff> {
-        let chunk = std::fs::read_to_string(file).map_err(mlua::Error::external)?;
-        lua.load(&chunk).eval()
-    }
-}
-
-pub struct Watcher {
-    files: HashMap<PathBuf, SystemTime>,
-    new: HashSet<PathBuf>,
-    last: Instant,
-    delay: Duration,
-}
-
-impl Watcher {
-    fn new() -> Self {
-        Self {
-            files: HashMap::new(),
-            new: HashSet::new(),
-            last: Instant::now(),
-            delay: Duration::from_millis(300),
-        }
-    }
-
-    pub fn watch(&mut self, path: impl Into<PathBuf>) -> bool {
-        let path: PathBuf = path.into();
-        self.new.insert(path.clone());
-
-        if let Ok(modified) = std::fs::metadata(&path).and_then(|m| m.modified()) {
-            self.files.insert(path, modified);
-            return true;
-        }
-
-        self.files.insert(path, SystemTime::UNIX_EPOCH);
-
-        false
-    }
-
-    pub fn queue(&mut self, path: impl Into<PathBuf>) {
-        self.new.insert(path.into());
-    }
-
-    pub fn unwatch(&mut self, path: impl AsRef<Path>) -> bool {
-        let path = path.as_ref();
-        self.new.remove(path);
-        self.files.remove(path).is_some()
-    }
-
-    fn changed(&mut self) -> impl Iterator<Item = &Path> {
-        let mut a = None;
-        let mut b = None;
-
-        if self.last.elapsed() > self.delay {
-            a = Some(self.files.iter_mut().filter_map(|(k, v)| {
-                let md = std::fs::metadata(&k).and_then(|md| md.modified()).ok()?;
-                if md <= *v {
-                    return None;
-                }
-                *v = md;
-                Some(&**k)
-            }));
-            self.last = Instant::now();
-        } else {
-            b = Some(std::iter::empty())
-        }
-
-        std::iter::from_fn(move || match (&mut a, &mut b) {
-            (Some(a), _) => a.next(),
-            (_, Some(b)) => b.next(),
-            _ => None,
-        })
     }
 }

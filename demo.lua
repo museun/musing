@@ -1,10 +1,15 @@
-local function sample(x, y, t, r, theta, ...)
-    local vx = -y + math.cos(theta + t)
-    local vy = x + math.sin(theta + t)
+local function sign(t)
+    return t / (math.abs(t) + 1e-6)
+end
 
-    local h = ((theta / (2 * math.pi)) + 0.5)
-    local s =  math.min(1.0, r * 0.4)
-    local v = math.min(1.0, r * 0.7)
+local function sample(x, y, t, r, theta, ...)
+    local a = math.sin(x+y+t)
+    local vx = -y * a
+    local vy = x * a
+
+    local h = a * 0.5 + 0.5
+    local s = 0.3
+    local v = 1.0
 
     return vx, vy, { h, s, v }
 end

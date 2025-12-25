@@ -1,4 +1,9 @@
-use crate::{color::Rgb, vff};
+use core::f32;
+
+use crate::{
+    color::Rgb,
+    vff::{self, History, HistoryIter},
+};
 
 trait RngExt {
     fn range(&mut self, start: f32, end: f32) -> f32;
@@ -20,7 +25,6 @@ struct Object {
 }
 
 pub struct Vectors {
-    should_clear: bool,
     objects: Vec<Object>,
     state: vff::State,
     max_objects: usize,
@@ -29,28 +33,20 @@ pub struct Vectors {
 
 impl Vectors {
     pub fn new() -> Self {
-        let mut this = Self {
-            should_clear: true,
+        Self {
             objects: vec![],
-            state: vff::State::new(),
+            state: vff::State::new("demo.lua"),
             max_objects: 10000,
             rng: fastrand::Rng::new(),
-        };
-        // TODO not like this
-        this.state.watcher.watch("demo.lua");
-        this
+        }
     }
 
     pub fn update(&mut self, t: f32, width: f32, height: f32) {
-        if std::mem::take(&mut self.should_clear) {
-            self.objects.clear();
-        }
-
         self.state.set_size(width, height);
 
         let step = const { 1.0 / 60.0 };
-        let field_scale = 2.0;
-        let speed_scale = 100.0;
+        let field_scale = 5.0;
+        let speed_scale = 10.0;
 
         let aspect = width / height;
 
@@ -69,7 +65,7 @@ impl Vectors {
 
         for obj in &mut self.objects {
             let nx = (obj.x / width) * 2.0 - 1.0;
-            let ny = (obj.x / width) * 2.0 - 1.0;
+            let ny = (obj.y / height) * 2.0 - 1.0;
 
             let x = nx * aspect * field_scale;
             let y = ny * field_scale;
@@ -78,6 +74,9 @@ impl Vectors {
 
             obj.x += u * speed_scale * step;
             obj.y += v * speed_scale * step;
+
+            // obj.x = obj.x.rem_euclid(width);
+            // obj.y = obj.y.rem_euclid(height);
 
             if obj.x < 0.0 || obj.x > width || obj.y < 0.0 || obj.y > height {
                 obj.age = obj.max_age + 1.0
@@ -91,10 +90,22 @@ impl Vectors {
     }
 
     pub fn draw(&self, placer: &mut impl Placer) {
-        placer.fill([0; 3]);
+        // placer.fill([0; 3]);
         for obj in &self.objects {
             placer.put(obj.x, obj.y, obj.color);
         }
+    }
+
+    pub fn reload(&mut self) {
+        self.state.reload();
+    }
+
+    pub fn history(&mut self) -> &mut History {
+        self.state.history_mut()
+    }
+
+    pub fn revisions(&self) -> HistoryIter<'_> {
+        self.state.history().iter()
     }
 }
 
